@@ -17,21 +17,27 @@ except ImportError:
 
 
 N_STEPS = 10_000_000
-COEF = 0.99
-EPS_VAR = 1.0
+COEF = -0.176255
+EPS_STD_BPS = 1.754620
+EPS_VAR = EPS_STD_BPS * EPS_STD_BPS
 LOOKBACK = 500
-INITIAL_PRICE = 100.0
+INITIAL_PRICE = 1.18
 INITIAL_CAPITAL = 1_000_000.0
 CASH_MIN = 0.0
 CASH_MAX = 2_000_000.0
-TRADE_SIZE = 1_000.0
-TRANSACTION_COST_BPS = 1.0
+TRADE_SIZE = 40_000.0
+TRANSACTION_COST_BPS = 0.1 / 2
 TRANSACTION_COST_RATE = TRANSACTION_COST_BPS / 10_000.0
+COMMISSION_BPS = 0.20
+COMMISSION_RATE = COMMISSION_BPS / 10_000.0
+MIN_COMMISSION_PER_ORDER = 2.00
+RETURN_SHOCK_BPS = 30.0
+TRADE_COOLDOWN_TICKS = 10
 
-THRESHOLDS = np.arange(0.05, 3.05, 0.05)
-EPSILONS = np.arange(0.0, 1.55, 0.05)
-N_WORKERS = 4
-
+THRESHOLDS = np.arange(0.10, 5.05, 0.025)
+EPSILONS = np.arange(0.0, 2.05, 0.025)
+MIN_TRADES = 100
+N_WORKERS = 2
 Z_GLOBAL = None
 PRICE_GLOBAL = None
 
@@ -47,6 +53,10 @@ if njit is not None:
         cash_max,
         trade_size,
         transaction_cost_rate,
+        commission_rate,
+        min_commission_per_order,
+        return_shock_bps,
+        trade_cooldown_ticks,
     ):
         n_params = params.shape[0]
         n_periods = price.shape[0] - 1
@@ -61,12 +71,17 @@ if njit is not None:
             trades = 0
             pnl_sum = 0.0
             pnl_sumsq = 0.0
+            cooldown = 0
 
             for t in range(1, z.shape[0]):
                 prev_pos = pos
                 z_t = z[t]
                 target_pos = pos
                 trade_cost = 0.0
+                price_return_bps = (price[t] / price[t - 1] - 1.0) * 10_000.0
+
+                if abs(price_return_bps) > return_shock_bps:
+                    cooldown = trade_cooldown_ticks
 
                 if z_t > thresh:
                     target_pos = -1
@@ -75,12 +90,17 @@ if njit is not None:
                 elif abs(z_t) < eps:
                     target_pos = 0
 
-                if target_pos != pos:
+                if cooldown == 0 and target_pos != pos:
                     trade_price = price[t]
                     target_shares = target_pos * trade_size / trade_price
                     share_delta = target_shares - shares
                     traded_notional = abs(share_delta) * trade_price
-                    cost = traded_notional * transaction_cost_rate
+                    spread_cost = traded_notional * transaction_cost_rate
+                    commission = max(
+                        traded_notional * commission_rate,
+                        min_commission_per_order,
+                    )
+                    cost = spread_cost + commission
                     next_cash = cash - share_delta * trade_price - cost
 
                     if next_cash >= cash_min and next_cash <= cash_max:
@@ -96,6 +116,9 @@ if njit is not None:
                     pnl_sumsq += pnl_t * pnl_t
                 else:
                     pnl_sum -= trade_cost
+
+                if cooldown > 0:
+                    cooldown -= 1
 
             ending_equity = cash + shares * price[-1]
             total_pnl = ending_equity - initial_capital
@@ -163,10 +186,15 @@ def run_one(params):
     cash = INITIAL_CAPITAL
     trades = 0
     pnl = np.zeros(len(price) - 1, dtype=np.float64)
+    cooldown = 0
 
     for t in range(1, len(z)):
         target_pos = pos
         trade_cost = 0.0
+        price_return_bps = (price[t] / price[t - 1] - 1.0) * 10_000.0
+
+        if abs(price_return_bps) > RETURN_SHOCK_BPS:
+            cooldown = TRADE_COOLDOWN_TICKS
 
         if z[t] > thresh:
             target_pos = -1
@@ -175,11 +203,16 @@ def run_one(params):
         elif abs(z[t]) < eps:
             target_pos = 0
 
-        if target_pos != pos:
+        if cooldown == 0 and target_pos != pos:
             target_shares = target_pos * TRADE_SIZE / price[t]
             share_delta = target_shares - shares
             traded_notional = abs(share_delta) * price[t]
-            cost = traded_notional * TRANSACTION_COST_RATE
+            spread_cost = traded_notional * TRANSACTION_COST_RATE
+            commission = max(
+                traded_notional * COMMISSION_RATE,
+                MIN_COMMISSION_PER_ORDER,
+            )
+            cost = spread_cost + commission
             next_cash = cash - share_delta * price[t] - cost
 
             if CASH_MIN <= next_cash <= CASH_MAX:
@@ -191,6 +224,9 @@ def run_one(params):
 
         if t < len(pnl):
             pnl[t] = shares * (price[t + 1] - price[t]) - trade_cost
+
+        if cooldown > 0:
+            cooldown -= 1
 
     ending_equity = cash + shares * price[-1]
     pnl_sum = ending_equity - INITIAL_CAPITAL
@@ -215,7 +251,11 @@ def run_one(params):
 
 if __name__ == "__main__":
     x = simulate_ar1(N_STEPS, COEF, EPS_VAR)
-    price = INITIAL_PRICE + x
+    # Empirical inputs from 199-second microprice return_bps AR(1):
+    # beta=-0.176255, eps_std=1.754620 bps. User rationale: cumsum
+    # returns are the realistic way to form prices, but the tradable edge is
+    # the short-horizon AR behavior in returns rather than a fixed price anchor.
+    price = INITIAL_PRICE * np.cumprod(1.0 + x / 10_000.0)
 
     z = make_zscore(x, lookback=LOOKBACK)
     init_globals(z, price)
@@ -237,6 +277,10 @@ if __name__ == "__main__":
             CASH_MAX,
             TRADE_SIZE,
             TRANSACTION_COST_RATE,
+            COMMISSION_RATE,
+            MIN_COMMISSION_PER_ORDER,
+            RETURN_SHOCK_BPS,
+            TRADE_COOLDOWN_TICKS,
         )
         res = pd.DataFrame(
             result_values,
@@ -262,12 +306,14 @@ if __name__ == "__main__":
             ))
         res = pd.DataFrame(results)
 
-    res = res.sort_values("pnl", ascending=False)
+    res = res[res["trades"] >= MIN_TRADES]
+    res = res.sort_values("sharpe", ascending=False)
 
+    print("best by Sharpe:")
     print(res.head(10))
     res.to_csv("mr_grid_results.csv", index=False)
 
-    heat = res.pivot(index="eps", columns="thresh", values="pnl").sort_index()
+    heat = res.pivot(index="eps", columns="thresh", values="sharpe").sort_index()
 
     plt.figure(figsize=(10, 5))
     plt.imshow(
@@ -281,10 +327,10 @@ if __name__ == "__main__":
             heat.index.max(),
         ],
     )
-    plt.colorbar(label="Total PnL")
+    plt.colorbar(label="Sharpe")
     plt.xlabel("threshold")
     plt.ylabel("exit epsilon")
-    plt.title("Mean-Reversion Strategy PnL")
+    plt.title("Mean-Reversion Strategy Sharpe")
     plt.tight_layout()
     plt.savefig("mr_heatmap.png", dpi=200)
     plt.close()
